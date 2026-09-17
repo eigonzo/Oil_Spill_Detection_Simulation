@@ -420,10 +420,19 @@ class PrecisionLandMerged(Node):
 
         # ---------------- params ----------------
         # outbound / tag1 routine
-        self.declare_parameter('takeoff_alt', 2.0)
-        self.declare_parameter('forward_speed', 0.4)             # m/s forward during search
-        self.declare_parameter('first_tag_frame', 'tag36h11:1')  # scan tag1 on outbound
-        self.declare_parameter('post_detect_forward_time_s', 1.6)# coast forward after detecting tag1
+        self.declare_parameter('takeoff_alt', 3.0)
+        self.declare_parameter('forward_speed', 0.4)             # m/s initial straight flight
+        self.declare_parameter('first_tag_frame', 'tag36h11:1')  # scan tag1 during sweep
+        self.declare_parameter('post_detect_forward_time_s', 1.6)# existing tag1 routine preserved
+
+        # horizontal lawnmower sweep: long legs LEFT/RIGHT, shifts FORWARD
+        self.declare_parameter('forward_before_sweep_m', 10.0)   # fly straight 10 m before sweep
+        self.declare_parameter('sweep_length_m', 4.0)            # full horizontal sweep width
+        self.declare_parameter('sweep_width_m', 4.0)             # left-right span
+        self.declare_parameter('track_spacing_m', 1.0)           # 1 m between rows
+        self.declare_parameter('sweep_speed', 0.25)              # m/s on long legs
+        self.declare_parameter('shift_speed', 0.15)              # m/s on lateral shifts
+        self.declare_parameter('sweep_lateral_sign', -1.0)       # first horizontal leg: -1=RIGHT, +1=LEFT
 
         # vertical actions for tag1 routine
         self.declare_parameter('tag1_descend_m', 1.0)            # descend 1 m
@@ -462,6 +471,13 @@ class PrecisionLandMerged(Node):
         # pull params
         self.takeoff_alt   = float(self.get_parameter('takeoff_alt').value)
         self.forward_speed = float(self.get_parameter('forward_speed').value)
+        self.forward_before_sweep_m = float(self.get_parameter('forward_before_sweep_m').value)
+        self.sweep_length_m = float(self.get_parameter('sweep_length_m').value)
+        self.sweep_width_m = float(self.get_parameter('sweep_width_m').value)
+        self.track_spacing_m = float(self.get_parameter('track_spacing_m').value)
+        self.sweep_speed = float(self.get_parameter('sweep_speed').value)
+        self.shift_speed = float(self.get_parameter('shift_speed').value)
+        self.sweep_lateral_sign = float(self.get_parameter('sweep_lateral_sign').value)
 
         self.first_tag_frame = str(self.get_parameter('first_tag_frame').value)
         self.post_detect_forward_time_s = float(self.get_parameter('post_detect_forward_time_s').value)
@@ -499,7 +515,8 @@ class PrecisionLandMerged(Node):
         (
             self.IDLE,
             self.TAKEOFF,
-            self.FWD_TO_TAG1,      # fly forward, watch for tag1
+            self.FWD_6M,           # fly straight 10 m before starting sweep
+            self.SWEEP_SEARCH,      # lawnmower sweep until tag1 is detected
             self.TAG1_COAST,       # keep going a bit after seeing tag1
             self.TAG1_DESCEND,     # descend 1 m
             self.TAG1_YAW_SWEEP,   # +30 -> back -> -30 -> back
@@ -513,7 +530,7 @@ class PrecisionLandMerged(Node):
             self.REALIGN,
             self.TOUCHDOWN,
             self.DONE
-        ) = range(16)
+        ) = range(17)
         self.state = self.IDLE
 
         # ---------------- mavros interfaces ----------------
@@ -563,6 +580,25 @@ class PrecisionLandMerged(Node):
         self.sweep_phase = 0
         self.yaw_target = None
         self.wait_ticks_left = 0
+
+        # lawnmower sweep bookkeeping
+        self.pre_sweep_start_x = None
+        self.pre_sweep_start_y = None
+        self.sweep_segment_start_x = None
+        self.sweep_segment_start_y = None
+        self.sweep_segment_index = 0
+        # Horizontal sweep: LEFT/RIGHT across the field, then FORWARD 1 m to next row.
+        # Start from center: LEFT 2 m, RIGHT 4 m, FWD 1 m,
+        # LEFT 4 m, FWD 1 m, RIGHT 4 m, then keep alternating until Tag1.
+        half_leg = self.sweep_length_m / 2.0
+        self.sweep_segments = [
+            ('HORIZ_LEFT', half_leg),
+            ('HORIZ_RIGHT', self.sweep_length_m),
+            ('SHIFT_FWD', self.track_spacing_m),
+            ('HORIZ_LEFT', self.sweep_length_m),
+            ('SHIFT_FWD', self.track_spacing_m),
+            ('HORIZ_RIGHT', self.sweep_length_m),
+        ]
 
         # PID controller memory (for tag0)
         self.x_sum_error = 0.0
@@ -679,6 +715,39 @@ class PrecisionLandMerged(Node):
         dy = self.pos_y - self.home_y
         return math.hypot(dx, dy)
 
+    def _distance_from(self, x0, y0):
+        if x0 is None or y0 is None:
+            return 0.0
+        return math.hypot(self.pos_x - x0, self.pos_y - y0)
+
+    def _start_sweep_segment(self):
+        self.sweep_segment_start_x = self.pos_x
+        self.sweep_segment_start_y = self.pos_y
+
+    def _sweep_segment_cmd(self):
+        """Return Twist for the current lawnmower segment."""
+        cmd = Twist()
+        kind, _ = self.sweep_segments[self.sweep_segment_index]
+
+        # Horizontal sweep relative to the takeoff heading:
+        #   body +Y = LEFT, body -Y = RIGHT
+        #   body +X = FORWARD to the next horizontal row
+        if kind == 'HORIZ_LEFT':
+            vx_body = 0.0
+            vy_body = abs(self.sweep_speed)
+        elif kind == 'HORIZ_RIGHT':
+            vx_body = 0.0
+            vy_body = -abs(self.sweep_speed)
+        else:  # SHIFT_FWD
+            vx_body = abs(self.shift_speed)
+            vy_body = 0.0
+
+        vx_enu, vy_enu = self._body_vel_to_enu(vx_body, vy_body, self.home_yaw)
+        cmd.linear.x = float(vx_enu)
+        cmd.linear.y = float(vy_enu)
+        cmd.linear.z = 0.0
+        return cmd
+
     def _yaw_to_target(self):
         err = ang_norm(self.yaw_enu - self.yaw_target) * -1.0  # target - current
         if abs(err) < math.radians(self.yaw_tol_deg):
@@ -724,14 +793,15 @@ class PrecisionLandMerged(Node):
                         f"Home set @ ({self.home_x:.2f},{self.home_y:.2f}) yaw={self.home_yaw:.2f}rad"
                     )
 
-                self.state = self.FWD_TO_TAG1
-                self.get_logger().info("Reached takeoff alt. → FWD_TO_TAG1")
+                self.pre_sweep_start_x = self.pos_x
+                self.pre_sweep_start_y = self.pos_y
+                self.state = self.FWD_6M
+                self.get_logger().info("Reached takeoff alt. → FWD_6M (10 m before sweep)")
 
-        # === FWD_TO_TAG1 (scan for tag1 while moving forward) ===
-        elif self.state == self.FWD_TO_TAG1:
+        # === FWD_6M (straight 10 m before horizontal sweep) ===
+        elif self.state == self.FWD_6M:
             cmd = Twist()
 
-            # move body-forward along home_yaw
             vx_body = self.forward_speed
             vy_body = 0.0
             vx_enu, vy_enu = self._body_vel_to_enu(vx_body, vy_body, self.home_yaw)
@@ -740,18 +810,60 @@ class PrecisionLandMerged(Node):
             cmd.linear.y = float(vy_enu)
             cmd.linear.z = 0.0
 
-            # check for tag1
+            dist = self._distance_from(self.pre_sweep_start_x, self.pre_sweep_start_y)
+            if dist >= self.forward_before_sweep_m:
+                self.sweep_segment_index = 0
+                self._start_sweep_segment()
+                self.state = self.SWEEP_SEARCH
+                self.get_logger().info(
+                    f"Reached {dist:.2f} m → SWEEP_SEARCH "
+                    f"({self.sweep_width_m:.1f} m wide x {self.sweep_length_m:.1f} m long)"
+                )
+                cmd = Twist()  # brief stop on transition
+
+            self.last_cmd = cmd
+
+        # === SWEEP_SEARCH (horizontal: LEFT/RIGHT passes + FORWARD row shifts) ===
+        elif self.state == self.SWEEP_SEARCH:
+            cmd = Twist()
+
+            # Tag1 can interrupt the sweep at any point.
             if self._tag_visible(self.first_tag_frame):
                 self.coast_ticks_left = int(self.post_detect_forward_time_s / self.dt_logic)
                 self.detect_alt = self.altitude
                 self.detect_yaw = self.yaw_enu
                 self.target_alt_down = max(0.1, self.detect_alt - self.tag1_descend_m)
-                self.target_alt_up   = self.detect_alt
+                self.target_alt_up = self.detect_alt
                 self.state = self.TAG1_COAST
                 self.get_logger().info(
-                    f"✅ Tag1 detected — coasting {self.post_detect_forward_time_s:.1f}s, "
-                    f"then descend to {self.target_alt_down:.2f} m"
+                    f"✅ Tag1 detected during sweep segment {self.sweep_segment_index + 1} "
+                    f"→ existing TAG1_COAST routine"
                 )
+                cmd = Twist()  # stop sweep immediately on detection
+            else:
+                cmd = self._sweep_segment_cmd()
+                _, target_dist = self.sweep_segments[self.sweep_segment_index]
+                seg_dist = self._distance_from(
+                    self.sweep_segment_start_x,
+                    self.sweep_segment_start_y
+                )
+
+                if seg_dist >= target_dist:
+                    self.sweep_segment_index += 1
+
+                    if self.sweep_segment_index >= len(self.sweep_segments):
+                        # Repeat the same search pattern if Tag1 was not found.
+                        self.sweep_segment_index = 0
+                        self.get_logger().warn(
+                            "Horizontal sweep completed without Tag1 → repeating pattern"
+                        )
+
+                    self._start_sweep_segment()
+                    kind, distance = self.sweep_segments[self.sweep_segment_index]
+                    self.get_logger().info(
+                        f"Sweep → segment {self.sweep_segment_index + 1}/"
+                        f"{len(self.sweep_segments)}: {kind}, {distance:.1f} m"
+                    )
 
             self.last_cmd = cmd
 
@@ -1017,9 +1129,12 @@ def main():
     node = PrecisionLandMerged()
     try:
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
